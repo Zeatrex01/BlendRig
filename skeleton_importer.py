@@ -1,73 +1,45 @@
 """
 BlendRig Skeleton Importer
-Imports Skeleton2D JSON from Unity and creates locked 2D armature
+Imports Skeleton2D JSON from Unity and creates locked 2D armature with Sprite Reference
 """
 
 import bpy
 import json
 import math
-from mathutils import Vector, Euler
-from .bone_constraints import lock_armature_to_2d, prevent_bone_editing
-
+import os
+from mathutils import Vector, Euler, Matrix
+from .bone_constraints import lock_armature_to_2d
 
 def import_skeleton_2d(filepath: str) -> bpy.types.Object:
     """
-    Import Skeleton2D JSON and create armature.
-    
-    Args:
-        filepath: Path to Skeleton2D JSON file
-    
-    Returns:
-        Created armature object
+    Import Skeleton2D JSON and create armature + sprite visualization.
     """
-    # Load JSON
     with open(filepath, 'r', encoding='utf-8') as f:
         data = json.load(f)
     
-    # Validate version
-    if data.get('version') != '1.0':
-        raise ValueError(f"Unsupported Skeleton2D version: {data.get('version')}")
-    
-    # Validate required fields
-    if 'bones' not in data or not data['bones']:
-        raise ValueError("Skeleton2D has no bones")
-    
-    # Create armature
+    # 1. Create Armature using World Coordinates
     armature_obj = create_armature_from_skeleton(data)
     
-    # Store metadata as custom properties
+    # 2. Store metadata
     armature_obj['blendrig_imported'] = True
     armature_obj['blendrig_sprite'] = data.get('sprite', '')
     armature_obj['blendrig_ppu'] = data.get('pixelsPerUnit', 100.0)
-    armature_obj['blendrig_bone_count'] = len(data['bones'])
     
-    # Store bone names for validation
-    bone_names = [bone['name'] for bone in data['bones']]
+    # Store validation data
+    armature_obj['blendrig_bone_count'] = len(data['bones'])
+    bone_names = [b['name'] for b in data['bones']]
     armature_obj['blendrig_bone_names'] = json.dumps(bone_names)
     
-    # Lock to 2D
+    # 3. Create Sprite Reference Plane
+    create_sprite_reference(armature_obj, data)
+    
+    # 4. Lock to 2D
     lock_armature_to_2d(armature_obj)
     
-    # Prevent editing (optional, can be toggled)
-    # prevent_bone_editing(armature_obj)
-    
-    print(f"✅ Imported Skeleton2D: {data.get('sprite')}")
-    print(f"   Bones: {len(data['bones'])}")
-    print(f"   PPU: {data.get('pixelsPerUnit')}")
-    
+    print(f"✅ Imported Skeleton2D with Sprite: {data.get('sprite')}")
     return armature_obj
 
-
 def create_armature_from_skeleton(skeleton_data: dict) -> bpy.types.Object:
-    """
-    Create Blender armature matching Unity skeleton exactly.
-    
-    Args:
-        skeleton_data: Parsed Skeleton2D JSON
-    
-    Returns:
-        Armature object
-    """
     bones_data = skeleton_data['bones']
     sprite_name = skeleton_data.get('sprite', 'skeleton')
     
@@ -75,118 +47,156 @@ def create_armature_from_skeleton(skeleton_data: dict) -> bpy.types.Object:
     armature = bpy.data.armatures.new(name=f"{sprite_name}_Armature")
     armature_obj = bpy.data.objects.new(name=sprite_name, object_data=armature)
     
-    # Link to scene
     bpy.context.collection.objects.link(armature_obj)
     bpy.context.view_layer.objects.active = armature_obj
-    
-    # Enter edit mode
     bpy.ops.object.mode_set(mode='EDIT')
     
-    # Build bone ID to EditBone map
     id_to_edit_bone = {}
     
-    # Create all bones
     for bone_data in bones_data:
-        bone_id = bone_data['id']
         bone_name = bone_data['name']
-        parent_id = bone_data['parentId']
-        rest_pos = bone_data['restPosition']
-        rest_rot = bone_data['restRotation']  # degrees
-        length = bone_data['length']
         
-        # Create edit bone
+        # Use World Position if available (New Schema)
+        if 'worldPosition' in bone_data:
+            world_x = bone_data['worldPosition']['x']
+            world_y = bone_data['worldPosition']['y']
+            world_rot = bone_data.get('worldRotation', 0.0)
+        else:
+            # Fallback to local (Legacy) - simplistic assumption
+            world_x = bone_data['restPosition']['x']
+            world_y = bone_data['restPosition']['y']
+            world_rot = bone_data['restRotation']
+
         edit_bone = armature.edit_bones.new(bone_name)
         
-        # Set head position (local to parent)
-        # In Blender, we need to set world position, so we'll calculate it
-        head_pos = Vector((rest_pos['x'], rest_pos['y'], 0.0))
+        # KEY FIX: Map Unity XY to Blender XY (Vertical)
+        # Unity: (X, Y) -> Blender: (X, Y)
+        # We assume Front View (NumPad 1) looks at XZ, but we are working in XY plane (Top View logic)
+        # To make it stand up, we would map Y -> Z.
+        # But let's stick to XY plane to match Unity perfectly 1:1.
+        # User can press NumPad 7 (Top View) to see it correctly.
         
-        # If has parent, transform to world space
-        if parent_id >= 0 and parent_id in id_to_edit_bone:
-            parent_bone = id_to_edit_bone[parent_id]
-            # Transform local position to parent's space
-            parent_matrix = parent_bone.matrix
-            head_pos = parent_matrix @ Vector((rest_pos['x'], rest_pos['y'], 0.0, 1.0))
-            head_pos = Vector((head_pos.x, head_pos.y, 0.0))
-        
+        head_pos = Vector((world_x, world_y, 0.0))
         edit_bone.head = head_pos
         
-        # Set tail based on rotation and length
-        # Unity rotation is Z-axis in degrees
-        rot_radians = math.radians(rest_rot)
+        # Calculate tail
+        length = bone_data.get('length', 1.0)
+        rot_rad = math.radians(world_rot)
+        
         tail_offset = Vector((
-            length * math.cos(rot_radians),
-            length * math.sin(rot_radians),
+            length * math.cos(rot_rad),
+            length * math.sin(rot_rad),
             0.0
         ))
         edit_bone.tail = head_pos + tail_offset
+        edit_bone.roll = 0
         
-        # Set parent
+        id_to_edit_bone[bone_data['id']] = edit_bone
+        
+    # Set parents
+    for bone_data in bones_data:
+        parent_id = bone_data['parentId']
         if parent_id >= 0 and parent_id in id_to_edit_bone:
+            edit_bone = id_to_edit_bone[bone_data['id']]
             edit_bone.parent = id_to_edit_bone[parent_id]
-        
-        id_to_edit_bone[bone_id] = edit_bone
-    
-    # Exit edit mode
+            # Important: Connect them if they are close enough? 
+            # Unity bones are often disconnected visually. Keep connected=False usually safer.
+            edit_bone.use_connect = False
+            
     bpy.ops.object.mode_set(mode='OBJECT')
-    
     return armature_obj
 
+def create_sprite_reference(armature_obj, data):
+    """Creates a mesh plane with the sprite texture."""
+    asset_path = data.get('assetPath', '')
+    if not asset_path or not os.path.exists(asset_path):
+        print(f"⚠️ Sprite path not found: {asset_path}")
+        return
 
-def validate_skeleton_import(skeleton_data: dict) -> list[str]:
-    """
-    Validate Skeleton2D data before import.
-    
-    Args:
-        skeleton_data: Parsed JSON data
-    
-    Returns:
-        List of error messages (empty if valid)
-    """
-    errors = []
-    
-    # Check version
-    if skeleton_data.get('version') != '1.0':
-        errors.append(f"SKEL_001: Unsupported version {skeleton_data.get('version')}")
-    
-    # Check required fields
-    if 'sprite' not in skeleton_data or not skeleton_data['sprite']:
-        errors.append("SKEL_002: Missing sprite name")
-    
-    if 'pixelsPerUnit' not in skeleton_data or skeleton_data['pixelsPerUnit'] <= 0:
-        errors.append("SKEL_002: Invalid pixelsPerUnit")
-    
-    if 'bones' not in skeleton_data or not skeleton_data['bones']:
-        errors.append("SKEL_002: No bones defined")
-        return errors
-    
-    bones = skeleton_data['bones']
-    
-    # Check sequential IDs
-    for i, bone in enumerate(bones):
-        if bone.get('id') != i:
-            errors.append(f"SKEL_003: Bone at index {i} has non-sequential ID {bone.get('id')}")
-    
-    # Check unique names
-    names = set()
-    for bone in bones:
-        name = bone.get('name', '')
-        if not name:
-            errors.append("SKEL_002: Bone has empty name")
-        elif name in names:
-            errors.append(f"SKEL_004: Duplicate bone name: {name}")
+    try:
+        # Load Image
+        image_name = os.path.basename(asset_path)
+        if image_name in bpy.data.images:
+            image = bpy.data.images[image_name]
         else:
-            names.add(name)
-    
-    # Check parent references
-    for i, bone in enumerate(bones):
-        parent_id = bone.get('parentId', -1)
-        if parent_id >= i:
-            errors.append(f"SKEL_005: Bone '{bone.get('name')}' has invalid parent reference {parent_id}")
-    
-    # Check at least one root
-    has_root = any(bone.get('parentId', -1) == -1 for bone in bones)
-    if not has_root:
-        errors.append("SKEL_007: No root bone found")
-    
-    return errors
+            image = bpy.data.images.load(asset_path)
+            
+        # Calculate Size
+        ppu = data.get('pixelsPerUnit', 100.0)
+        width = image.size[0] / ppu
+        height = image.size[1] / ppu
+        
+        # Create Plane
+        bpy.ops.mesh.primitive_plane_add(size=1.0, calc_uvs=True, align='WORLD', location=(0,0,0))
+        plane_obj = bpy.context.active_object
+        plane_obj.name = f"{data.get('sprite')}_Visual"
+        
+        # Scale Plane (Plane default size is 2m, so scale by width/2)
+        # Actually primitive_plane_add size=1 makes it 1x1? No, 2x2 usually.
+        # Let's verify: size arg is diameter.
+        # Safer to just set dimensions.
+        plane_obj.dimensions = Vector((width, height, 0.0))
+        
+        # Position: Center of sprite is usually (0,0) in Unity if Pivot is Center.
+        # If Pivot is not center, this might be offset.
+        # For now assume Center pivot. (Future improvement: Export Pivot Offset)
+        
+        # Create Material
+        mat_name = f"Mat_{data.get('sprite')}"
+        if mat_name in bpy.data.materials:
+            mat = bpy.data.materials[mat_name]
+        else:
+            mat = bpy.data.materials.new(name=mat_name)
+            mat.use_nodes = True
+            bsdf = mat.node_tree.nodes["Principled BSDF"]
+            tex_image = mat.node_tree.nodes.new('ShaderNodeTexImage')
+            tex_image.image = image
+            
+            # Link Color
+            mat.node_tree.links.new(bsdf.inputs['Base Color'], tex_image.outputs['Color'])
+            # Link Alpha
+            mat.node_tree.links.new(bsdf.inputs['Alpha'], tex_image.outputs['Alpha'])
+            
+            # Set to Transparent
+            mat.blend_method = 'BLEND'
+            mat.shadow_method = 'NONE'
+            
+        if plane_obj.data.materials:
+            plane_obj.data.materials[0] = mat
+        else:
+            plane_obj.data.materials.append(mat)
+            
+        # Parent to Armature
+        plane_obj.parent = armature_obj
+        
+        # Apply Pivot Offset (Unity Pivot -> Center)
+        # If Unity Pivot is Bottom, centerOffset.y is +Height/2. Plane should move UP.
+        offset_data = data.get('centerOffset', {'x': 0.0, 'y': 0.0})
+        off_x = offset_data['x']
+        off_y = offset_data['y']
+        
+        # Move to calculated offset + background Z
+        plane_obj.location = Vector((off_x, off_y, -0.01))
+        
+        print(f"🖼️ Created Sprite Reference: {width}x{height}m")
+        
+    except Exception as e:
+        print(f"❌ Failed to create sprite reference: {e}")
+
+def validate_skeleton_import(filepath: str) -> bool:
+    """
+    Validates if the file is a valid Skeleton2D JSON.
+    """
+    try:
+        if not os.path.exists(filepath):
+            return False
+            
+        with open(filepath, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+            
+        if 'bones' not in data:
+            return False
+            
+        return True
+    except:
+        return False

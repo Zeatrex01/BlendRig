@@ -61,85 +61,99 @@ def extract_keyframes_2d(armature_obj: bpy.types.Object, action: bpy.types.Actio
     # Build tracks per bone
     bone_tracks = {}  # bone_name -> track data
     
+    # Sort bones to ensure parent dependency (not strictly needed for matrix calc but good practice)
+    # Actually we just iterate fcurves, but better to iterate BONES to ensure we capture all channels
+    # But wait, we only want to export animated bones? 
+    # Yes, but we need to sample every frame.
+    
+    # Better approach: Iterate all pose bones that have animation
+    animated_bones = set()
     for fcurve in action.fcurves:
-        # Parse data path: pose.bones["BoneName"].location, etc.
-        if not fcurve.data_path.startswith("pose.bones"):
-            continue
+        if fcurve.data_path.startswith("pose.bones"):
+            try:
+                name = fcurve.data_path.split('"')[1]
+                animated_bones.add(name)
+            except:
+                pass
+                
+    # Prepare tracks
+    for bone_name in animated_bones:
+        bone_tracks[bone_name] = {
+            'boneName': bone_name,
+            'positionKeys': [],
+            'rotationKeys': [],
+            'scaleKeys': []
+        }
+
+    # Iterate FRAMES (Sample every frame)
+    # This acts like "Baking", which is safer for cross-software
+    range_start = int(action.frame_range[0])
+    range_end = int(action.frame_range[1])
+    
+    # Store previous values to optimize (only add key if changed? Unity handles linear interp well)
+    # For now, let's export ALL frames or optimize slightly. 
+    # Let's export step=1 frames.
+    
+    print(f"   Sampling frames {range_start} to {range_end}...")
+    
+    for frame in range(range_start, range_end + 1):
+        bpy.context.scene.frame_set(frame)
+        bpy.context.view_layer.update() # Force dependency graph update
+        time = (frame - range_start) / fps
         
-        # Extract bone name
-        try:
-            bone_name = fcurve.data_path.split('"')[1]
-        except IndexError:
-            continue
-        
-        # Ensure track exists
-        if bone_name not in bone_tracks:
-            bone_tracks[bone_name] = {
-                'boneName': bone_name,
-                'positionKeys': [],
-                'rotationKeys': [],
-                'scaleKeys': []
-            }
-        
-        track = bone_tracks[bone_name]
-        
-        # Determine property type
-        if ".location" in fcurve.data_path:
-            # Position keyframes (XY only) - sample FULL pose
-            axis = fcurve.array_index  # 0=x, 1=y, 2=z
-            if axis < 2:  # Only X and Y
-                for keyframe in fcurve.keyframe_points:
-                    time = (keyframe.co[0] - frame_start) / fps
-                    frame_num = int(keyframe.co[0])
-                    
-                    # Find or create position keyframe at this time
-                    existing = next((k for k in track['positionKeys'] if abs(k['time'] - time) < 0.001), None)
-                    if not existing:
-                        # Sample BOTH X and Y from pose bone at this frame
-                        bpy.context.scene.frame_set(frame_num)
-                        pose_bone = armature_obj.pose.bones.get(bone_name)
-                        if pose_bone:
-                            loc = pose_bone.location
-                            new_key = {
-                                'time': time,
-                                'value': {'x': loc.x, 'y': loc.y}
-                            }
-                            track['positionKeys'].append(new_key)
-        
-        elif ".rotation_euler" in fcurve.data_path:
-            # Rotation keyframes (Z axis only)
-            axis = fcurve.array_index
-            if axis == 2:  # Z axis
-                for keyframe in fcurve.keyframe_points:
-                    time = (keyframe.co[0] - frame_start) / fps
-                    value_radians = keyframe.co[1]
-                    value_degrees = math.degrees(value_radians)  # Convert to degrees
-                    
-                    track['rotationKeys'].append({
-                        'time': time,
-                        'value': value_degrees
-                    })
-        
-        elif ".scale" in fcurve.data_path:
-            # Scale keyframes (XY only) - sample FULL pose
-            axis = fcurve.array_index
-            if axis < 2:
-                for keyframe in fcurve.keyframe_points:
-                    time = (keyframe.co[0] - frame_start) / fps
-                    frame_num = int(keyframe.co[0])
-                    
-                    existing = next((k for k in track['scaleKeys'] if abs(k['time'] - time) < 0.001), None)
-                    if not existing:
-                        # Sample BOTH X and Y from pose bone at this frame
-                        bpy.context.scene.frame_set(frame_num)
-                        pose_bone = armature_obj.pose.bones.get(bone_name)
-                        if pose_bone:
-                            scale = pose_bone.scale
-                            new_key = {
-                                'time': time,
-                                'value': {'x': scale.x, 'y': scale.y}
-                            }
-                            track['scaleKeys'].append(new_key)
+        for bone_name in animated_bones:
+            p_bone = armature_obj.pose.bones.get(bone_name)
+            if not p_bone: continue
+            
+            # Calculate Parent-Relative Matrix
+            if p_bone.parent:
+                # Local matrix = ParentInverse * ChildMatrix
+                parent_mat = p_bone.parent.matrix.copy()
+                my_mat = p_bone.matrix.copy()
+                local_mat = parent_mat.inverted() @ my_mat
+            else:
+                # Root bone: Relative to Armature
+                local_mat = p_bone.matrix.copy()
+            
+            # Extract Transforms
+            pos = local_mat.to_translation()
+            rot_euler = local_mat.to_euler('XYZ')
+            scale = local_mat.to_scale()
+            
+            # COORDINATE MAPPING (Blender Bone -> Unity Bone)
+            # Blender Bone: Y is Length, X is Side, Z is Axis
+            # Unity Bone:   X is Length, Y is Side, Z is Axis
+            #
+            # Matrix: Unity = Rot(-90) * Blender (approx)
+            # Unity X = Blender Y
+            # Unity Y = -Blender X
+            
+            # Position Swap
+            unity_pos_x = pos.y
+            unity_pos_y = -pos.x
+            
+            # Scale Swap (Length is Y in Blender -> X in Unity)
+            unity_scale_x = scale.y
+            unity_scale_y = scale.x
+
+            # Add Keyframes
+            track = bone_tracks[bone_name]
+            
+            track['positionKeys'].append({
+                'time': time,
+                'value': {'x': unity_pos_x, 'y': unity_pos_y}
+            })
+            
+            # Rotation (Z) - Relative rotation is invariant in 2D plane
+            track['rotationKeys'].append({
+                'time': time,
+                'value': math.degrees(rot_euler.z)
+            })
+            
+            track['scaleKeys'].append({
+                'time': time,
+                'value': {'x': unity_scale_x, 'y': unity_scale_y}
+            })
     
     # Sort keyframes by time
     for track in bone_tracks.values():

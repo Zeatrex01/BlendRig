@@ -6,8 +6,8 @@ Blender add-on for authoring 2D sprite rigs and animations
 bl_info = {
     "name": "BlendRig: 2D Animation Pipeline",
     "author": "BlendRig Team",
-    "version": (2, 0, 0),
-    "blender": (4, 0, 0),
+    "version": (2, 2, 0),
+    "blender": (4, 5, 0),
     "location": "View3D > Sidebar > BlendRig",
     "description": "Bidirectional 2D skeletal animation pipeline for Unity",
     "category": "Import-Export",
